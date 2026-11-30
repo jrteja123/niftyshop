@@ -9,12 +9,13 @@ Or deploy to Streamlit Cloud — point at the repo, set Python version 3.10+.
 
 from __future__ import annotations
 import datetime as dt
+from dataclasses import replace
 
 import pandas as pd
 import streamlit as st
 
 from data import (
-    UNIVERSE_CONFIG, load_universe, get_prices, get_benchmark,
+    UNIVERSE_CONFIG, UNIVERSE_DIR, load_universe, get_prices, get_benchmark,
     get_benchmark_ticker,
 )
 from strategy import StrategyConfig, run_backtest, compute_daily_indicators
@@ -67,7 +68,54 @@ end_date = st.sidebar.date_input(
 universe_name = st.sidebar.selectbox(
     "Universe",
     options=list(UNIVERSE_CONFIG.keys()),
-    index=1,  # default Nifty 500
+    index=1,  # default Nifty 200
+)
+
+_pit_path = UNIVERSE_DIR / "history" / f"{UNIVERSE_CONFIG[universe_name][0].replace('ind_', '').replace('list.csv', '')}_pit.csv"
+_universe_methods = [
+    "Point-in-time proxy (recommended)",
+    "Today's constituents (survivorship-biased)",
+]
+if _pit_path.exists():
+    _universe_methods.insert(0, "Point-in-time CSV (official history)")
+universe_method = st.sidebar.selectbox(
+    "Universe membership",
+    options=_universe_methods,
+    index=0,
+    help=(
+        "Point-in-time proxy: every Jan/Jul review, keep the top N stocks by "
+        "trailing 6-month traded value (from the Nifty 500 pool), effective "
+        "Apr/Oct — using only data available at the time. Removes the "
+        "'stocks that later joined the index' look-ahead.\n\n"
+        "Today's constituents: uses the current list for the whole history "
+        "(v5 behaviour). Inflates returns.\n\n"
+        f"Point-in-time CSV: appears if {_pit_path.name} exists in "
+        "universes/history/ with columns effective_date,symbol."
+    ),
+)
+if universe_name == "Nifty 500" and universe_method.startswith("Point-in-time proxy"):
+    st.sidebar.caption(
+        "ℹ️ The price seed only holds today's Nifty 500, so the proxy cannot "
+        "remove survivorship for Nifty 500 itself."
+    )
+
+execution_label = st.sidebar.selectbox(
+    "Trade execution",
+    options=["Next day's open (realistic)", "Same-day close (legacy)"],
+    index=0,
+    help="Signals use the rebalance day's close. 'Next day's open' fills "
+         "trades at the following session's open, which is what you can "
+         "actually do. 'Same-day close' assumes you trade at the exact close "
+         "the signal was computed on (optimistic).",
+)
+
+model_tax = st.sidebar.checkbox(
+    "Model Indian capital-gains tax",
+    value=True,
+    help="FIFO lots; STCG 15% (20% from 23-Jul-2024), LTCG 0% before "
+         "Apr-2018, then 10% (12.5% from 23-Jul-2024) above the annual "
+         "exemption; loss set-off and carry-forward; 4% cess; tax paid at "
+         "the start of each new financial year. Surcharge not modelled.",
 )
 
 rebalance_mode = st.sidebar.selectbox(
@@ -185,9 +233,15 @@ with st.sidebar.expander("Advanced Parameters"):
     disable_trimming = st.checkbox(
         "Disable trimming (let winners run)",
         value=True,
-        help="If checked, the strategy never sells shares of a name that is still in the top-20 target. "
+        help="If checked, the strategy never sells shares of a name that is still in the target list. "
              "Reduces trade count and STCG. Allows portfolio to drift top-heavy over time.",
     )
+    min_trade_pct = st.number_input(
+        "Min top-up / trim size (% of target position)", 0.0, 50.0, 10.0, 1.0,
+        help="Skip adjustments smaller than this share of the target position "
+             "size. Avoids tiny trades (e.g. buying 1 share) whose fixed "
+             "charges outweigh the benefit. 0 = v5 behaviour.",
+    ) / 100
     use_daily_sma_exit = st.checkbox(
         "Daily per-stock SMA exit",
         value=False,
@@ -225,23 +279,29 @@ run_button = st.sidebar.button("▶️ Run Backtest", type="primary",
 
 st.title("📈 Nifty Momentum Strategy Backtester")
 st.markdown(
-    "Daily-timeframe 12-1 momentum strategy with regime filter and sector caps. "
-    "Holds the top N momentum stocks from your chosen universe, rebalanced periodically."
+    "Daily-timeframe 12-1 momentum strategy with sector caps and an optional "
+    "market regime filter. Holds the top N momentum stocks from your chosen "
+    "universe, rebalanced periodically."
 )
 
 with st.expander("⚠️ Backtest caveats — read before trusting results"):
     st.markdown(
         """
-        - **Survivorship bias:** the constituent CSVs reflect the *current*
-          index members. Stocks that were added during the test window appear
-          as if they were always investable; stocks that were removed are
-          missing. This inflates historical returns.
-        - **No fundamentals:** the strategy uses only OHLCV data. It cannot
-          react to earnings, news, or shareholding changes.
-        - **Tax not modelled:** all returns are pre-tax. Annual turnover for
-          this strategy is typically 200-700%, mostly STCG (20% in India).
-        - **Slippage assumption:** 0.10% round-trip is realistic for liquid
-          mid-caps but optimistic for small-caps.
+        - **Survivorship bias (reduced, not removed):** the point-in-time
+          proxy stops the backtest from buying stocks before they were large
+          and liquid enough to be in the index. But the price seed only holds
+          *today's* Nifty 500, so stocks that later collapsed or delisted are
+          still missing. Treat results as an **upper bound**.
+        - **Proxy ≠ official index:** membership is ranked by traded value,
+          not free-float market cap, so it differs from the real Nifty 200 by
+          a few dozen names at any time.
+        - **Benchmark is a price index:** stock prices are dividend-adjusted
+          but the benchmark index is not (roughly 1–1.5%/yr of dividends).
+        - **Costs:** default 0.50% round trip (STT, exchange, stamp, GST,
+          slippage). DP charges per sell are not modelled separately.
+        - **Tax:** modelled when ticked (see sidebar help); assumes the
+          highest-slab investor with no other gains or losses.
+        - **No fundamentals:** OHLCV only.
         - **Past performance ≠ future returns.** Especially in momentum.
         """
     )
@@ -274,11 +334,32 @@ cfg = StrategyConfig(
     max_daily_move_pct=float(max_daily_move),
     sector_cap=int(sector_cap),
     disable_trimming=bool(disable_trimming),
+    min_trade_fraction=float(min_trade_pct),
     daily_sma_exit_period=daily_sma_exit_period,
+    start_date=pd.Timestamp(start_date),
+    execution="next_open" if execution_label.startswith("Next") else "same_close",
+    universe_mode=(
+        "pit" if universe_method.startswith("Point-in-time CSV")
+        else "liquidity_proxy" if universe_method.startswith("Point-in-time proxy")
+        else "current"
+    ),
+    universe_size={"Nifty 50": 50, "Nifty 200": 200, "Nifty 500": 500}[universe_name],
+    model_tax=bool(model_tax),
 )
 
 start_str = start_date.strftime("%Y-%m-%d")
 end_str = end_date.strftime("%Y-%m-%d")
+
+# Warm-up: load enough history BEFORE the start date for the momentum
+# lookback, regime SMA and liquidity ranking. Trading still begins on
+# start_date; earlier bars are used for indicators only.
+_warm_td = max(
+    cfg.momentum_lookback_td + cfg.momentum_skip_td,
+    cfg.regime_sma,
+    cfg.universe_liquidity_window_td,
+    cfg.daily_sma_exit_period or 0,
+) + 40
+warm_start_str = (pd.Timestamp(start_date) - pd.Timedelta(days=int(_warm_td * 1.5))).strftime("%Y-%m-%d")
 
 # If user opted into seed-only mode, clamp end_str to what the seed has
 if use_seed_only and not seed_df.empty:
@@ -295,11 +376,22 @@ if use_seed_only and not seed_df.empty:
 with st.spinner(f"Loading {universe_name} universe..."):
     try:
         universe = load_universe(universe_name)
+        pool = load_universe("Nifty 500")  # sector map + proxy candidate pool
     except FileNotFoundError as e:
         st.error(str(e))
         st.stop()
-    symbols = universe["yf_symbol"].tolist()
-    sector_map = dict(zip(universe["yf_symbol"], universe["sector"]))
+    sector_map = dict(zip(pool["yf_symbol"], pool["sector"]))
+    sector_map.update(dict(zip(universe["yf_symbol"], universe["sector"])))
+    membership_df = None
+    if cfg.universe_mode == "liquidity_proxy":
+        symbols = pool["yf_symbol"].tolist()
+    elif cfg.universe_mode == "pit":
+        membership_df = pd.read_csv(_pit_path)
+        membership_df["symbol"] = membership_df["symbol"].astype(str).str.strip()
+        membership_df.loc[~membership_df["symbol"].str.endswith(".NS"), "symbol"] += ".NS"
+        symbols = sorted(set(membership_df["symbol"]))
+    else:
+        symbols = universe["yf_symbol"].tolist()
 
 # --- Load prices (may trigger yfinance fetch for delta)
 progress_placeholder = st.empty()
@@ -309,7 +401,7 @@ def price_cb(done, total, msg):
     progress_bar.progress(min(done / total, 1.0), text=msg)
 
 try:
-    prices = get_prices(symbols, start_str, end_str,
+    prices = get_prices(symbols, warm_start_str, end_str,
                         progress_callback=price_cb,
                         use_seed_only=use_seed_only)
 except Exception as e:
@@ -323,34 +415,33 @@ if prices.empty:
     st.stop()
 
 st.success(
-    f"Loaded {len(prices):,} bars across {prices['symbol'].nunique()} symbols."
+    f"Loaded {len(prices):,} bars across {prices['symbol'].nunique()} symbols "
+    f"(including warm-up history from {warm_start_str})."
 )
 
-# --- Load benchmark
+# --- Load benchmark (with warm-up so the regime SMA is ready on day one)
 benchmark_failed = False
 with st.spinner(f"Loading benchmark for {universe_name}..."):
     try:
-        bench_close, bench_ticker = get_benchmark(universe_name, start_str, end_str,
+        bench_close, bench_ticker = get_benchmark(universe_name, warm_start_str, end_str,
                                                    use_seed_only=use_seed_only)
     except Exception as e:
         st.warning(
             f"⚠️ Benchmark load failed: {e}\n\n"
             "**Auto-disabling the regime filter for this run** since it depends "
-            "on the benchmark. Strategy will stay fully invested. Drawdowns will "
-            "be larger than usual. Try again later when yfinance recovers, or "
-            "supply a seed parquet."
+            "on the benchmark."
         )
         bench_close = pd.Series(dtype=float)
         bench_ticker = "N/A"
         benchmark_failed = True
         if cfg.use_regime_filter:
-            cfg.use_regime_filter = False  # auto-disable rather than sit in cash
+            cfg.use_regime_filter = False
 
 # --- Compute indicators
 with st.spinner("Computing momentum indicators..."):
     prices_with_ind = compute_daily_indicators(prices, cfg)
 
-# --- Run backtest
+# --- Run backtest (post-tax main run + pre-tax comparison run)
 progress_placeholder = st.empty()
 progress_bar = progress_placeholder.progress(0, text="Running backtest...")
 
@@ -360,34 +451,56 @@ def bt_cb(done, total, msg):
 try:
     result = run_backtest(
         prices_with_ind, bench_close, sector_map, cfg,
-        progress_callback=bt_cb,
+        progress_callback=bt_cb, membership=membership_df,
     )
     result.benchmark_ticker = bench_ticker
+    result_pretax = None
+    if cfg.model_tax:
+        progress_bar.progress(0, text="Running pre-tax comparison...")
+        result_pretax = run_backtest(
+            prices_with_ind, bench_close, sector_map, replace(cfg, model_tax=False),
+            progress_callback=bt_cb, membership=membership_df,
+        )
 except Exception as e:
     st.error(f"Backtest failed: {e}")
     raise
 finally:
     progress_placeholder.empty()
 
+for w in result.warnings:
+    st.warning(w)
+
 # ---------------------------------------------------------------------------
 # RESULTS
 # ---------------------------------------------------------------------------
 
 m_strategy = compute_metrics(result.equity, "Strategy")
+m_pretax = compute_metrics(result_pretax.equity, "Pre-tax") if result_pretax is not None else None
 m_benchmark = compute_metrics(result.benchmark, f"{universe_name} ({bench_ticker})") \
     if not result.benchmark.empty else {}
 
 # --- Performance Comparison: 3 columns
 st.header("📊 Performance Comparison")
+st.caption(
+    f"Universe: **{universe_method}** · Execution: **{execution_label}** · "
+    f"Tax: **{'modelled' if cfg.model_tax else 'not modelled'}** · "
+    f"Regime filter: **{'on' if cfg.use_regime_filter else 'off'}**"
+)
 col1, col2, col3 = st.columns(3)
 
 with col1:
-    st.subheader("🎯 Strategy")
+    st.subheader("🎯 Strategy" + (" (after tax)" if cfg.model_tax else ""))
     st.metric("Total Return", f"{m_strategy['total_return_pct']:+.2f}%")
-    st.metric("CAGR", f"{m_strategy['cagr_pct']:+.2f}%")
+    st.metric("CAGR", f"{m_strategy['cagr_pct']:+.2f}%",
+              delta=(f"{m_pretax['cagr_pct']:+.2f}% before tax" if m_pretax else None),
+              delta_color="off")
     st.metric("Sharpe Ratio", f"{m_strategy['sharpe']:.2f}")
     st.metric("Max Drawdown", f"{m_strategy['max_drawdown_pct']:.2f}%")
     st.metric("Final Value", f"₹{m_strategy['final_value']:,.0f}")
+    if cfg.model_tax:
+        st.metric("Final value if fully sold today (after tax)",
+                  f"₹{result.summary['final_value_after_liquidation_tax']:,.0f}")
+        st.caption(f"Tax paid over the backtest: ₹{result.summary['tax_paid']:,.0f}")
 
 with col2:
     st.subheader(f"📉 {universe_name} Benchmark")
@@ -437,6 +550,24 @@ if not yearly.empty:
         st.plotly_chart(yearly_returns_chart(yearly), use_container_width=True)
     with col_b:
         st.dataframe(yearly, hide_index=True, use_container_width=True)
+    if result_pretax is not None:
+        y_pre = yearly_breakdown(result_pretax.equity)[["year", "return_pct"]].rename(
+            columns={"return_pct": "pre_tax_pct"})
+        y_cmp = y_pre.merge(yearly[["year", "return_pct"]].rename(columns={"return_pct": "after_tax_pct"}), on="year")
+        st.caption("Before vs after tax (tax for each financial year is paid in the following April):")
+        st.dataframe(y_cmp, hide_index=True, use_container_width=True)
+
+# --- Tax
+if cfg.model_tax and not result.tax_log.empty:
+    st.header("🧾 Capital-Gains Tax by Financial Year")
+    tl = result.tax_log.copy()
+    tl["paid_on"] = pd.to_datetime(tl["paid_on"]).dt.date
+    st.dataframe(tl, hide_index=True, use_container_width=True)
+    st.caption(
+        f"Total paid: ₹{result.summary['tax_paid']:,.0f}. Tax still owed if the "
+        f"current portfolio were sold today: ₹{result.summary['liquidation_tax_estimate']:,.0f}. "
+        "Nearly all exits are short-term (held under 12 months)."
+    )
 
 # --- Rolling Returns
 st.header("🔄 Rolling Annualized Returns")
@@ -509,12 +640,15 @@ else:
 
 # --- Capital deployment
 st.header("💰 Capital Deployment")
-deployed = capital_deployment_series(result.equity, result.holdings_log)
+if not result.cash.empty:
+    deployed = ((1 - result.cash / result.equity) * 100).clip(lower=0, upper=100).fillna(0)
+else:
+    deployed = capital_deployment_series(result.equity, result.holdings_log)
 st.plotly_chart(capital_deployment_chart(deployed), use_container_width=True)
+_reason = ("the regime filter, " if cfg.use_regime_filter else "") + "waiting for the next-day fill, or too few qualifying stocks"
 st.caption(
-    f"Strategy was invested on {(deployed > 50).sum()} of {len(deployed)} days "
-    f"({100 * (deployed > 50).sum() / len(deployed):.1f}%) "
-    "— rest of the time it sat in cash due to the regime filter."
+    f"Strategy was more than half invested on {(deployed > 50).sum()} of {len(deployed)} days "
+    f"({100 * (deployed > 50).sum() / len(deployed):.1f}%). Time in cash comes from {_reason}."
 )
 
 # --- Next signal (what would the strategy buy at the next rebalance)
@@ -561,9 +695,11 @@ if not enriched_trades.empty:
     recent["date"] = pd.to_datetime(recent["date"]).dt.date
     if "entry_date" in recent.columns:
         recent["entry_date"] = pd.to_datetime(recent["entry_date"]).dt.date
+    if "signal_date" in recent.columns:
+        recent["signal_date"] = pd.to_datetime(recent["signal_date"]).dt.date
     display_cols = [
-        "date", "action", "symbol", "shares", "price", "value",
-        "entry_date", "entry_price", "holding_days", "pnl_pct",
+        "date", "signal_date", "action", "symbol", "shares", "price", "value",
+        "entry_date", "entry_price", "holding_days", "pnl_pct", "realised_gain",
     ]
     display_cols = [c for c in display_cols if c in recent.columns]
     st.dataframe(
@@ -580,7 +716,8 @@ if not enriched_trades.empty:
     )
     st.caption(
         f"Showing 50 most recent of {len(enriched_trades):,} total trades. "
-        "Entry columns populated for SELL/TRIM rows."
+        "`date` is the fill date; `signal_date` is the close the decision was made on. "
+        "Entry and P&L columns are filled on exit rows (FIFO, after costs)."
     )
 else:
     st.info("No trades executed.")
@@ -600,6 +737,13 @@ with col_d2:
         "Download equity curve (CSV)",
         result.equity.to_csv().encode("utf-8"),
         file_name=f"equity_{universe_name.lower().replace(' ', '')}_{end_str}.csv",
+        mime="text/csv",
+    )
+if cfg.model_tax and not result.tax_log.empty:
+    st.download_button(
+        "Download tax log (CSV)",
+        result.tax_log.to_csv(index=False).encode("utf-8"),
+        file_name=f"tax_{universe_name.lower().replace(' ', '')}_{end_str}.csv",
         mime="text/csv",
     )
 with col_d3:

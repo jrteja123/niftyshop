@@ -108,7 +108,7 @@ def enrich_trades_with_entry_info(trades: pd.DataFrame) -> pd.DataFrame:
                 s["cost_basis"] = 0.0
             s["cost_basis"] += sh * px
             s["shares"] += sh
-        elif act in ("SELL", "TRIM", "EMA_EXIT", "SMA_EXIT"):
+        elif act in ("SELL", "TRIM", "TAX_SELL", "EMA_EXIT", "SMA_EXIT"):
             if s["shares"] > 0:
                 avg_cost = s["cost_basis"] / s["shares"]
                 entry_dates[i] = s["entry_date"]
@@ -130,8 +130,12 @@ def enrich_trades_with_entry_info(trades: pd.DataFrame) -> pd.DataFrame:
 
     df["entry_date"] = entry_dates
     df["entry_price"] = entry_prices
-    df["holding_days"] = holding_days
-    df["pnl_pct"] = pnl_pcts
+    # The v6 engine already reports FIFO, cost-inclusive pnl_pct and
+    # holding_days on exit rows; only fill them in when absent.
+    if "holding_days" not in df.columns:
+        df["holding_days"] = holding_days
+    if "pnl_pct" not in df.columns:
+        df["pnl_pct"] = pnl_pcts
     return df
 
 
