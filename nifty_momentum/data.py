@@ -59,6 +59,24 @@ _IST = __import__("zoneinfo").ZoneInfo("Asia/Kolkata")
 _CLOSE_SETTLED = __import__("datetime").time(16, 30)
 
 
+def _last_settled_session(end) -> pd.Timestamp:
+    """Latest date whose daily bar can be complete, given `end` and the IST clock."""
+    return pd.Timestamp(_yf_end(end)) - pd.Timedelta(days=1)
+
+
+# Symbols whose last download attempt returned nothing new (Yahoo hasn't
+# published the bar yet, or the symbol is delisted / a placeholder). Kept in
+# process memory so repeated runs don't re-download the same empty gap.
+# sym -> (target_date, unix_time_of_attempt)
+_FETCH_MISSES: dict = {}
+_MISS_TTL_SEC = 60 * 60  # retry after an hour (Yahoo usually catches up)
+
+
+def _recently_missed(sym: str, target: pd.Timestamp) -> bool:
+    hit = _FETCH_MISSES.get(sym)
+    return bool(hit and hit[0] >= target and (__import__("time").time() - hit[1]) < _MISS_TTL_SEC)
+
+
 def _yf_end(end) -> str:
     now_ist = pd.Timestamp.now(tz=_IST)
     today_ist = now_ist.tz_localize(None).normalize()
@@ -243,6 +261,69 @@ def fetch_delta_prices(
     return out
 
 
+
+# ---------------------------------------------------------------------------
+# Provisional bar for the latest session
+# ---------------------------------------------------------------------------
+# Yahoo often leaves the latest daily close EMPTY for many hours after NSE
+# closes (on 30-Nov-2026 it was still empty after midnight), and yfinance
+# drops that row. For a month-end signal traded at the next open, waiting is
+# not an option, so we build the missing day's bar from Yahoo's 5-minute data,
+# which is complete right after the close. These bars are NOT saved to the
+# seed: once Yahoo publishes the official close, it replaces them.
+_PROVISIONAL: dict = {}          # {"day": Timestamp, "time": float, "df": DataFrame}
+_PROVISIONAL_TTL_SEC = 30 * 60
+
+
+def fetch_provisional_bars(symbols: list[str], day: pd.Timestamp) -> pd.DataFrame:
+    """Daily OHLCV for `day` built from 5-minute bars (complete sessions only)."""
+    import time as _time
+    import yfinance as yf
+    cached = _PROVISIONAL.get("df")
+    if (cached is not None and _PROVISIONAL.get("day") == day
+            and _time.time() - _PROVISIONAL.get("time", 0) < _PROVISIONAL_TTL_SEC):
+        have_syms = set(cached["symbol"]) | set(_PROVISIONAL.get("tried", ()))
+        if set(symbols) <= have_syms:
+            return cached[cached["symbol"].isin(symbols)]
+    rows = []
+    for i in range(0, len(symbols), 50):
+        chunk = symbols[i:i + 50]
+        try:
+            raw = yf.download(chunk, start=day.strftime("%Y-%m-%d"),
+                              end=(day + pd.Timedelta(days=1)).strftime("%Y-%m-%d"),
+                              interval="5m", group_by="ticker", auto_adjust=False,
+                              progress=False, threads=True)
+        except Exception as e:
+            print(f"[data] provisional fetch failed: {e}")
+            continue
+        if raw is None or raw.empty:
+            continue
+        for sym in chunk:
+            try:
+                d = raw[sym] if isinstance(raw.columns, pd.MultiIndex) else raw
+            except KeyError:
+                continue
+            d = d.dropna(subset=["Close"])
+            if d.empty:
+                continue
+            idx = d.index.tz_convert("Asia/Kolkata") if d.index.tz is not None else d.index
+            d = d[idx.normalize().tz_localize(None) == day] if d.index.tz is not None else d
+            if len(d) < 60:   # incomplete session (a full NSE day has 75 bars)
+                continue
+            rows.append({"date": day, "open": float(d["Open"].iloc[0]),
+                         "high": float(d["High"].max()), "low": float(d["Low"].min()),
+                         "close": float(d["Close"].iloc[-1]),
+                         "volume": float(d["Volume"].sum()), "symbol": sym})
+    out = pd.DataFrame(rows, columns=["date", "open", "high", "low", "close", "volume", "symbol"])
+    prev = _PROVISIONAL.get("df") if _PROVISIONAL.get("day") == day else None
+    if prev is not None:
+        out = pd.concat([prev[~prev["symbol"].isin(out["symbol"])], out], ignore_index=True)
+    _PROVISIONAL.update({"day": day, "time": _time.time(), "df": out,
+                         "tried": set(_PROVISIONAL.get("tried", ())) | set(symbols)
+                         if _PROVISIONAL.get("day") == day else set(symbols)})
+    return out[out["symbol"].isin(symbols)]
+
+
 def get_prices(
     symbols: list[str],
     start: str,
@@ -282,22 +363,28 @@ def get_prices(
     # occasionally trigger an unnecessary fetch on Indian market holidays
     # that fall on weekdays — minor cost, much simpler than full holiday calendar.
     symbols_to_fetch: dict[str, str] = {}    # symbol -> per-symbol fetch_start (ISO)
+    # Only ask for bars that can exist: today's bar only after the close has
+    # settled (see _yf_end). Otherwise every run during market hours, or
+    # before Yahoo publishes the close, would re-download the same empty gap.
+    settled_ts = min(end_ts, _last_settled_session(end))
     for sym in symbols:
         last = latest_per_symbol.get(sym)
+        if _recently_missed(sym, settled_ts):
+            continue
         if last is None:
             # Never cached -> need full range from start
             if not use_seed_only:
                 symbols_to_fetch[sym] = start
             continue
 
-        if last >= end_ts:
-            continue  # already covers requested window
+        if last >= settled_ts:
+            continue  # already covers every bar that can exist
 
         # Count business days strictly between last_date and end_date.
         # If there are no business days in that gap, the symbol is effectively
         # up-to-date — NSE was closed.
         gap_start = (last + pd.Timedelta(days=1)).normalize()
-        gap_end = end_ts.normalize()
+        gap_end = settled_ts.normalize()
         if gap_start > gap_end:
             continue
         # bdate_range is inclusive on both ends; counts Mon-Fri
@@ -323,15 +410,32 @@ def get_prices(
         # We download a slightly wider window for some symbols (cheap) so
         # everything goes through ONE batched fetch instead of N separate ones.
         # Drop-duplicates at merge time handles any overlap with seed.
-        earliest_start = min(symbols_to_fetch.values())
-        syms_to_fetch = list(symbols_to_fetch.keys())
-        print(f"[data] consolidated fetch: {len(syms_to_fetch)} symbols from {earliest_start} to {end}")
+        # Two batches: symbols that only need a recent gap, and symbols never
+        # cached (need full history). Mixing them made ONE uncached symbol
+        # (e.g. a placeholder or delisted ticker) force a multi-year download
+        # of every symbol on every run.
+        gap_group = {k: v for k, v in symbols_to_fetch.items() if k in latest_per_symbol}
+        new_group = [k for k in symbols_to_fetch if k not in latest_per_symbol]
 
         delta_frames = []
-        if pd.Timestamp(earliest_start) <= end_ts:
-            d = fetch_delta_prices(syms_to_fetch, earliest_start, end, progress_callback)
+        for group_syms, group_start in (
+            (list(gap_group), min(gap_group.values()) if gap_group else None),
+            (new_group, start if new_group else None),
+        ):
+            if not group_syms or pd.Timestamp(group_start) > end_ts:
+                continue
+            print(f"[data] fetch: {len(group_syms)} symbols from {group_start} to {end}")
+            d = fetch_delta_prices(group_syms, group_start, end, progress_callback)
+            got_new = set()
             if not d.empty:
                 delta_frames.append(d)
+                for sym_, mx in d.groupby("symbol")["date"].max().items():
+                    if latest_per_symbol.get(sym_) is None or mx > latest_per_symbol[sym_]:
+                        got_new.add(sym_)
+            now_ = __import__("time").time()
+            for sym_ in group_syms:
+                if sym_ not in got_new:
+                    _FETCH_MISSES[sym_] = (settled_ts, now_)
 
         if delta_frames:
             delta = pd.concat(delta_frames, ignore_index=True)
@@ -356,10 +460,27 @@ def get_prices(
             # Use the combined data going forward in this run
             have = combined_seed[combined_seed["symbol"].isin(symbols)]
 
+    # Latest session still missing (Yahoo hasn't published the daily close):
+    # fill it in memory from 5-minute data so month-end signals are usable.
+    provisional_day = None
+    if not use_seed_only and not have.empty and settled_ts.weekday() < 5:
+        latest_now = have.groupby("symbol")["date"].max()
+        lagging = [s_ for s_, d_ in latest_now.items()
+                   if d_ < settled_ts and (settled_ts - d_).days <= 7]
+        if lagging:
+            prov = fetch_provisional_bars(lagging, settled_ts.normalize())
+            if not prov.empty:
+                have = pd.concat([have, prov], ignore_index=True)
+                provisional_day = settled_ts.normalize()
+                print(f"[data] provisional {provisional_day.date()} bars for "
+                      f"{prov['symbol'].nunique()}/{len(lagging)} symbols")
+
     # Return the slice that matches the requested window
     if have.empty:
         return have
-    return have[(have["date"] >= start_ts) & (have["date"] <= end_ts)].copy()
+    out = have[(have["date"] >= start_ts) & (have["date"] <= end_ts)].copy()
+    out.attrs["provisional_date"] = provisional_day
+    return out
 
 
 # ---------------------------------------------------------------------------

@@ -384,7 +384,12 @@ with st.spinner(f"Loading {universe_name} universe..."):
     except FileNotFoundError as e:
         st.error(str(e))
         st.stop()
-    sector_map = dict(zip(pool["yf_symbol"], pool["sector"]))
+    sector_map = {}
+    _former = UNIVERSE_DIR / "history" / "former_members_sectors.csv"
+    if _former.exists():  # sectors for stocks that have left the index
+        _fm = pd.read_csv(_former)
+        sector_map.update(dict(zip(_fm["Symbol"].str.strip() + ".NS", _fm["Industry"])))
+    sector_map.update(dict(zip(pool["yf_symbol"], pool["sector"])))
     sector_map.update(dict(zip(universe["yf_symbol"], universe["sector"])))
     membership_df = None
     official_members = set(universe["yf_symbol"])
@@ -395,7 +400,13 @@ with st.spinner(f"Loading {universe_name} universe..."):
     official_effective = max(d for d in (pd.Timestamp(_ed.year, 4, 1), pd.Timestamp(_ed.year, 10, 1),
                                          pd.Timestamp(_ed.year - 1, 10, 1)) if d <= _ed)
     if cfg.universe_mode == "liquidity_proxy":
-        symbols = pool["yf_symbol"].tolist()
+        # Candidate pool for past periods: today's Nifty 500, the selected
+        # universe, AND every stock we hold price history for. Stocks that
+        # have since dropped out of the index stay in the backtest (dropping
+        # them would re-introduce survivorship bias). Live signals still use
+        # only the selected universe's official list.
+        seed_syms = set(seed_df["symbol"].unique()) if not seed_df.empty else set()
+        symbols = sorted(set(pool["yf_symbol"]) | official_members | seed_syms)
     elif cfg.universe_mode == "pit":
         membership_df = pd.read_csv(_pit_path)
         membership_df["symbol"] = membership_df["symbol"].astype(str).str.strip()
@@ -424,6 +435,15 @@ finally:
 if prices.empty:
     st.error("No price data available for the selected window.")
     st.stop()
+
+_prov_day = prices.attrs.get("provisional_date")
+if _prov_day is not None:
+    st.warning(
+        f"⏳ Yahoo hasn't published the official {_prov_day.date()} daily close yet, so "
+        f"that day's prices are **provisional**: built from Yahoo's 5-minute data "
+        "(last traded price). NSE's official close can differ slightly, so stocks "
+        "near the cut-off could swap. Re-run later to use the official close."
+    )
 
 st.success(
     f"Loaded {len(prices):,} bars across {prices['symbol'].nunique()} symbols "
