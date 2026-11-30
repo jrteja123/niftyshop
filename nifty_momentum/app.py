@@ -52,8 +52,10 @@ st.set_page_config(
 
 st.sidebar.title("Strategy Parameters")
 
-# Date defaults: 5 years ago to today
-default_end = dt.date.today()
+# Date defaults: 5 years ago to today. Use India time: Streamlit Cloud runs
+# on UTC, which is still "yesterday" until 05:30 IST.
+from zoneinfo import ZoneInfo
+default_end = dt.datetime.now(ZoneInfo("Asia/Kolkata")).date()
 default_start = default_end - dt.timedelta(days=5 * 365)
 
 start_date = st.sidebar.date_input(

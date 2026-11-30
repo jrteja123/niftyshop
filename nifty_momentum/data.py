@@ -48,6 +48,26 @@ UNIVERSE_CONFIG = {
 # UNIVERSE
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# yfinance end-date handling
+# ---------------------------------------------------------------------------
+# yfinance treats `end` as EXCLUSIVE, so passing the end date as-is never
+# downloads that day's bar. We pass end + 1 day, except that today's bar is
+# only requested after the NSE close has settled (16:30 IST); before that a
+# partial intraday bar would be saved to the seed as if it were the close.
+_IST = __import__("zoneinfo").ZoneInfo("Asia/Kolkata")
+_CLOSE_SETTLED = __import__("datetime").time(16, 30)
+
+
+def _yf_end(end) -> str:
+    now_ist = pd.Timestamp.now(tz=_IST)
+    today_ist = now_ist.tz_localize(None).normalize()
+    end_ts = pd.Timestamp(end).normalize()
+    if end_ts >= today_ist:
+        end_ts = today_ist if now_ist.time() >= _CLOSE_SETTLED else today_ist - pd.Timedelta(days=1)
+    return (end_ts + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+
+
 @st.cache_data(show_spinner=False)
 def load_universe(universe_name: str) -> pd.DataFrame:
     """Read the constituent CSV for a named index. Returns symbol + sector."""
@@ -136,7 +156,7 @@ def fetch_delta_prices(
         for attempt in range(max_retries):
             try:
                 df = yf.download(
-                    chunk, start=start, end=end,
+                    chunk, start=start, end=_yf_end(end),
                     group_by="ticker", auto_adjust=True,
                     progress=False, threads=True,
                 )
@@ -190,7 +210,7 @@ def fetch_delta_prices(
                     f"retry {j + 1}/{len(failed_symbols)}: {sym}"
                 )
             try:
-                df = yf.download(sym, start=start, end=end,
+                df = yf.download(sym, start=start, end=_yf_end(end),
                                  auto_adjust=True, progress=False)
                 if df is None or df.empty:
                     continue
@@ -414,7 +434,7 @@ def get_benchmark(
 
         # Need to fetch from yfinance
         try:
-            df = yf.download(ticker, start=fetch_start_str, end=end,
+            df = yf.download(ticker, start=fetch_start_str, end=_yf_end(end),
                              auto_adjust=True, progress=False)
         except Exception as e:
             print(f"[bench] {ticker} download exception: {e}")
