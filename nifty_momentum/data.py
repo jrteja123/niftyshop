@@ -86,9 +86,13 @@ def _yf_end(end) -> str:
     return (end_ts + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
 
 
-@st.cache_data(show_spinner=False)
 def load_universe(universe_name: str) -> pd.DataFrame:
-    """Read the constituent CSV for a named index. Returns symbol + sector."""
+    """Read the constituent CSV for a named index. Returns symbol + sector.
+
+    The cache key includes the file's modification time and size, so an
+    updated CSV (e.g. after an NSE index review) is picked up without a
+    manual cache clear or app reboot.
+    """
     cfg = UNIVERSE_CONFIG.get(universe_name)
     if cfg is None:
         raise ValueError(f"Unknown universe: {universe_name}")
@@ -97,6 +101,12 @@ def load_universe(universe_name: str) -> pd.DataFrame:
         raise FileNotFoundError(
             f"{csv_path} missing. The app needs constituent CSVs in {UNIVERSE_DIR}/"
         )
+    st_ = csv_path.stat()
+    return _load_universe_cached(str(csv_path), st_.st_mtime, st_.st_size)
+
+
+@st.cache_data(show_spinner=False)
+def _load_universe_cached(csv_path: str, mtime: float, size: int) -> pd.DataFrame:
     df = pd.read_csv(csv_path)
     df["yf_symbol"] = df["Symbol"].astype(str).str.strip() + ".NS"
     df = df.rename(columns={"Industry": "sector"})
@@ -113,17 +123,27 @@ def get_benchmark_ticker(universe_name: str) -> tuple[str, str]:
 # PRICES — seed-first strategy
 # ---------------------------------------------------------------------------
 
-@st.cache_data(show_spinner=False)
 def load_price_seed() -> pd.DataFrame:
-    """Load the bundled price seed parquet. Returns empty DataFrame if absent."""
-    if PRICES_SEED.exists():
-        df = pd.read_parquet(PRICES_SEED)
+    """Load the bundled price seed parquet. Returns empty DataFrame if absent.
+    Cached per file modification time, so a newly committed seed is used."""
+    mtime = PRICES_SEED.stat().st_mtime if PRICES_SEED.exists() else 0.0
+    return _load_price_seed_cached(str(PRICES_SEED), mtime)
+
+
+@st.cache_data(show_spinner=False)
+def _load_price_seed_cached(seed_path: str, mtime: float) -> pd.DataFrame:
+    PRICES_SEED_ = Path(seed_path)
+    if PRICES_SEED_.exists():
+        df = pd.read_parquet(PRICES_SEED_)
         df["date"] = pd.to_datetime(df["date"])
         for c in ("open", "high", "low", "close", "volume"):
             if c in df.columns:
                 df[c] = pd.to_numeric(df[c], errors="coerce")
         return df.dropna(subset=["close", "open"])
     return pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume", "symbol"])
+
+
+load_price_seed.clear = _load_price_seed_cached.clear  # used after persisting new data
 
 
 def _normalize_date_column(df: pd.DataFrame) -> pd.DataFrame:
