@@ -504,6 +504,8 @@ def run_backtest(
     cfg: StrategyConfig,
     progress_callback: Optional[Callable] = None,
     membership: Optional[pd.DataFrame] = None,
+    current_members: Optional[set] = None,
+    current_members_effective: Optional[pd.Timestamp] = None,
 ) -> BacktestResult:
     """
     Run the momentum backtest.
@@ -515,6 +517,11 @@ def run_backtest(
     sector_map: {yf_symbol: sector} for the sector cap.
     membership: optional point-in-time table (effective_date, symbol), used
                 when cfg.universe_mode == "pit".
+    current_members / current_members_effective: the official constituent
+                list and the date it took effect. In "liquidity_proxy" mode the
+                proxy is only used for periods BEFORE that date; from it onward
+                (including the next-rebalance signal) the official list is used,
+                because today's membership is known and carries no look-ahead.
     """
     warnings_out: list[str] = []
     c_half = cfg.cost_round_trip / 2.0
@@ -539,6 +546,10 @@ def run_backtest(
     if cfg.universe_mode == "liquidity_proxy":
         adv_pv = pv("adv_liq").reindex(all_dates)
         universe_schedule = build_liquidity_membership(adv_pv, int(cfg.universe_size))
+        if current_members:
+            eff = pd.Timestamp(current_members_effective) if current_members_effective is not None else all_dates[-1]
+            universe_schedule = [x for x in universe_schedule if x[0] < eff]
+            universe_schedule.append((eff, frozenset(current_members)))
     elif cfg.universe_mode == "pit":
         if membership is None or membership.empty:
             warnings_out.append("PIT universe requested but no membership table supplied; using current list.")
@@ -829,6 +840,8 @@ def run_backtest(
     # ---- next signal (as of last close)
     try:
         allowed = members_on(universe_schedule, last_date)
+        if cfg.universe_mode == "liquidity_proxy" and current_members:
+            allowed = frozenset(current_members)  # live decisions use today's official list
         tg, _, _, ranked = _select_targets(last_date, mom_pv, maxret_pv, liq_pv, close_ff,
                                            sma_pv, sector_map, cfg, allowed)
         inv = bool(regime_daily.loc[last_date])

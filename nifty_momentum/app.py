@@ -85,10 +85,12 @@ universe_method = st.sidebar.selectbox(
     options=_universe_methods,
     index=0,
     help=(
-        "Point-in-time proxy: every Jan/Jul review, keep the top N stocks by "
-        "trailing 6-month traded value (from the Nifty 500 pool), effective "
-        "Apr/Oct — using only data available at the time. Removes the "
-        "'stocks that later joined the index' look-ahead.\n\n"
+        "Point-in-time proxy: for past periods, every Jan/Jul review keeps the "
+        "top N stocks by trailing 6-month traded value (from the Nifty 500 "
+        "pool), effective Apr/Oct, using only data available at the time. "
+        "Removes the 'stocks that later joined the index' look-ahead. From the "
+        "latest Apr/Oct review onward, and for the next-rebalance signal, the "
+        "official list is used.\n\n"
         "Today's constituents: uses the current list for the whole history "
         "(v5 behaviour). Inflates returns.\n\n"
         f"Point-in-time CSV: appears if {_pit_path.name} exists in "
@@ -385,6 +387,13 @@ with st.spinner(f"Loading {universe_name} universe..."):
     sector_map = dict(zip(pool["yf_symbol"], pool["sector"]))
     sector_map.update(dict(zip(universe["yf_symbol"], universe["sector"])))
     membership_df = None
+    official_members = set(universe["yf_symbol"])
+    # The official list in universes/ is today's constituents. NSE's
+    # semi-annual changes take effect around 1 April and 1 October, so the
+    # official list is used from the most recent of those dates.
+    _ed = pd.Timestamp(end_str)
+    official_effective = max(d for d in (pd.Timestamp(_ed.year, 4, 1), pd.Timestamp(_ed.year, 10, 1),
+                                         pd.Timestamp(_ed.year - 1, 10, 1)) if d <= _ed)
     if cfg.universe_mode == "liquidity_proxy":
         symbols = pool["yf_symbol"].tolist()
     elif cfg.universe_mode == "pit":
@@ -454,6 +463,7 @@ try:
     result = run_backtest(
         prices_with_ind, bench_close, sector_map, cfg,
         progress_callback=bt_cb, membership=membership_df,
+        current_members=official_members, current_members_effective=official_effective,
     )
     result.benchmark_ticker = bench_ticker
     result_pretax = None
@@ -462,6 +472,7 @@ try:
         result_pretax = run_backtest(
             prices_with_ind, bench_close, sector_map, replace(cfg, model_tax=False),
             progress_callback=bt_cb, membership=membership_df,
+            current_members=official_members, current_members_effective=official_effective,
         )
 except Exception as e:
     st.error(f"Backtest failed: {e}")
@@ -655,6 +666,14 @@ st.caption(
 
 # --- Next signal (what would the strategy buy at the next rebalance)
 st.header("🎯 Next Rebalance Signal")
+if cfg.universe_mode == "liquidity_proxy":
+    st.caption(
+        f"Picked from the official **{universe_name}** list (today's constituents). "
+        f"The backtest uses that list from {official_effective.date()} and the "
+        "point-in-time proxy for earlier periods."
+    )
+elif cfg.universe_mode == "current":
+    st.caption(f"Picked from the official **{universe_name}** list (today's constituents).")
 ns = result.next_signal
 if ns.get("in_cash"):
     st.warning(
