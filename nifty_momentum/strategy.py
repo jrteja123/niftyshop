@@ -845,12 +845,29 @@ def run_backtest(
         tg, _, _, ranked = _select_targets(last_date, mom_pv, maxret_pv, liq_pv, close_ff,
                                            sma_pv, sector_map, cfg, allowed)
         inv = bool(regime_daily.loc[last_date])
+        lb, sk = int(cfg.momentum_lookback_td), int(cfg.momentum_skip_td)
+
+        def audit(sym):
+            """Prices and dates the momentum number was computed from, so a
+            signal can be checked against any chart."""
+            ser = close_raw[sym].loc[:last_date].dropna()
+            row = {"symbol": sym, "rank": int(ranked.index.get_loc(sym)) + 1,
+                   "mom_signal_pct": round(ranked.loc[sym, "mom_signal"] * 100, 2),
+                   "sector": sector_map.get(sym, "Unknown")}
+            if len(ser) > lb:
+                row.update({
+                    "price_now": round(float(ser.iloc[-1]), 2), "date_now": ser.index[-1].date(),
+                    "price_1m_ago": round(float(ser.iloc[-1 - sk]), 2), "date_1m_ago": ser.index[-1 - sk].date(),
+                    "price_12m_ago": round(float(ser.iloc[-1 - lb]), 2), "date_12m_ago": ser.index[-1 - lb].date(),
+                })
+            return row
+
+        chosen = set(tg)
         next_signal = {
             "as_of": last_date, "in_cash": not inv, "regime_invested": inv,
-            "target_symbols": [{
-                "symbol": s, "mom_signal_pct": round(ranked.loc[s, "mom_signal"] * 100, 2),
-                "close": round(ranked.loc[s, "close"], 2), "sector": sector_map.get(s, "Unknown"),
-            } for s in tg],
+            "target_symbols": [audit(s) for s in tg],
+            # the next five qualifying stocks that just missed the cut
+            "next_in_line": [audit(s) for s in ranked.index if s not in chosen][:5],
         }
     except Exception as e:  # pragma: no cover
         next_signal = {"as_of": last_date, "in_cash": False, "target_symbols": [], "error": str(e)}

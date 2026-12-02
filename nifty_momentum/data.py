@@ -730,3 +730,86 @@ def get_benchmark(
         f"Tried tickers: {tried}. "
         f"{'Seed-only mode: ensure your seed contains one of these tickers.' if use_seed_only else 'yfinance is rate-limiting or the index ticker is broken. Try seed-only mode or wait 5 minutes.'}"
     )
+
+
+# ---------------------------------------------------------------------------
+# TOTAL RETURN INDICES (NSE / niftyindices.com)
+# ---------------------------------------------------------------------------
+# Yahoo has no data for the Nifty200 Momentum 30 index, and its Nifty 200
+# series is a PRICE index (no dividends), while the strategy's stock prices
+# are dividend-adjusted. The bundled CSV holds NSE's official Total Return
+# Index (dividends reinvested) for both, so comparisons are like-for-like.
+TRI_FILE = CACHE_DIR / "benchmarks_tri.csv"
+TRI_SERIES = {  # csv column -> NSE index name
+    "nifty200_tri": "NIFTY 200",
+    "nifty200_momentum30_tri": "NIFTY200 MOMENTUM 30",
+}
+_TRI_TOPUP = {"time": 0.0}
+
+
+def _topup_tri_from_nse(df: pd.DataFrame) -> pd.DataFrame:
+    """Best effort: append days after the CSV's last date from niftyindices.com.
+    Silently does nothing if the site is unreachable (it may block cloud
+    servers); the bundled CSV is then used as-is."""
+    import time as _time
+    if _time.time() - _TRI_TOPUP["time"] < 3600:
+        return df
+    _TRI_TOPUP["time"] = _time.time()
+    last = pd.Timestamp(df["date"].max())
+    settled = _last_settled_session(pd.Timestamp.now(tz=_IST).tz_localize(None).normalize())
+    if last >= settled:
+        return df
+    try:
+        import requests
+        start = (last + pd.Timedelta(days=1)).strftime("%d-%b-%Y")
+        end = settled.strftime("%d-%b-%Y")
+        frames = []
+        for col, name in TRI_SERIES.items():
+            cinfo = ("{'name':'%s','startDate':'%s','endDate':'%s','indexName':'%s'}"
+                     % (name, start, end, name))
+            r = requests.post(
+                "https://www.niftyindices.com/BackPage/getTotalReturnIndexString",
+                json={"cinfo": cinfo}, timeout=8,
+                headers={"User-Agent": "Mozilla/5.0", "Origin": "https://www.niftyindices.com",
+                         "Referer": "https://www.niftyindices.com/reports/historical-data"})
+            data = r.json()
+            if isinstance(data, dict) and "d" in data:
+                data = data["d"]
+            if isinstance(data, str):
+                import json as _json
+                data = _json.loads(data)
+            rows = [(pd.to_datetime(x["Date"]), float(str(x["TotalReturnsIndex"]).replace(",", "")))
+                    for x in data if x.get("TotalReturnsIndex") not in (None, "-", "")]
+            if rows:
+                frames.append(pd.DataFrame(rows, columns=["date", col]).set_index("date"))
+        if len(frames) == len(TRI_SERIES):
+            new = pd.concat(frames, axis=1).dropna().reset_index()
+            new = new[new["date"] > last]
+            if not new.empty:
+                df = pd.concat([df, new], ignore_index=True).sort_values("date")
+                try:
+                    df.to_csv(TRI_FILE, index=False, date_format="%Y-%m-%d")
+                except Exception:
+                    pass
+                print(f"[tri] topped up {len(new)} day(s) from niftyindices.com")
+    except Exception as e:
+        print(f"[tri] niftyindices top-up skipped: {e}")
+    return df
+
+
+def load_tri_benchmarks(use_seed_only: bool = False) -> pd.DataFrame:
+    """Daily TRI levels indexed by date; columns as in TRI_SERIES. Empty if
+    the bundled file is missing."""
+    if not TRI_FILE.exists():
+        return pd.DataFrame()
+    df = _load_tri_cached(str(TRI_FILE), TRI_FILE.stat().st_mtime)
+    if not use_seed_only:
+        df = _topup_tri_from_nse(df.copy())
+    return df.set_index("date").sort_index()
+
+
+@st.cache_data(show_spinner=False)
+def _load_tri_cached(path: str, mtime: float) -> pd.DataFrame:
+    df = pd.read_csv(path)
+    df["date"] = pd.to_datetime(df["date"])
+    return df

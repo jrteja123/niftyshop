@@ -16,7 +16,7 @@ import streamlit as st
 
 from data import (
     UNIVERSE_CONFIG, UNIVERSE_DIR, load_universe, get_prices, get_benchmark,
-    get_benchmark_ticker,
+    get_benchmark_ticker, load_tri_benchmarks,
 )
 from strategy import StrategyConfig, run_backtest, compute_daily_indicators
 from metrics import (
@@ -52,11 +52,14 @@ st.set_page_config(
 
 st.sidebar.title("Strategy Parameters")
 
-# Date defaults: 5 years ago to today. Use India time: Streamlit Cloud runs
+# Date defaults: fixed start (below) to today. Use India time: Streamlit Cloud runs
 # on UTC, which is still "yesterday" until 05:30 IST.
 from zoneinfo import ZoneInfo
 default_end = dt.datetime.now(ZoneInfo("Asia/Kolkata")).date()
-default_start = default_end - dt.timedelta(days=5 * 365)
+# Fixed default start so results are comparable from day to day. 2016-02-01
+# is the earliest start with a full 12-month warm-up in the bundled data
+# (which begins 2015-01-01). Change it in the sidebar for other windows.
+default_start = dt.date(2016, 2, 1)
 
 start_date = st.sidebar.date_input(
     "Start Date", value=default_start,
@@ -120,6 +123,13 @@ model_tax = st.sidebar.checkbox(
          "Apr-2018, then 10% (12.5% from 23-Jul-2024) above the annual "
          "exemption; loss set-off and carry-forward; 4% cess; tax paid at "
          "the start of each new financial year. Surcharge not modelled.",
+)
+
+fund_cost_pct = st.sidebar.number_input(
+    "Momentum 30 index fund cost (% per year)", 0.0, 2.0, 0.40, 0.05,
+    help="Used for the 'buy an index fund instead' comparison: annual expense "
+         "ratio of a Nifty200 Momentum 30 index fund or ETF (direct plans are "
+         "roughly 0.3–0.5%). The index itself (TRI) has no costs.",
 )
 
 rebalance_mode = st.sidebar.selectbox(
@@ -274,7 +284,7 @@ with st.sidebar.expander("Advanced Parameters"):
     ) / 100
 
 run_button = st.sidebar.button("▶️ Run Backtest", type="primary",
-                                use_container_width=True)
+                                width="stretch")
 
 
 # ---------------------------------------------------------------------------
@@ -299,8 +309,10 @@ with st.expander("⚠️ Backtest caveats — read before trusting results"):
         - **Proxy ≠ official index:** membership is ranked by traded value,
           not free-float market cap, so it differs from the real Nifty 200 by
           a few dozen names at any time.
-        - **Benchmark is a price index:** stock prices are dividend-adjusted
-          but the benchmark index is not (roughly 1–1.5%/yr of dividends).
+        - **Benchmarks:** Nifty 200 and Nifty200 Momentum 30 use NSE's Total
+          Return Index (dividends reinvested), matching the strategy's
+          dividend-adjusted prices. For Nifty 50 / 500 the Yahoo price index
+          is used (no dividends, ~1–1.5%/yr lower).
         - **Costs:** default 0.50% round trip (STT, exchange, stamp, GST,
           slippage). DP charges per sell are not modelled separately.
         - **Tax:** modelled when ticked (see sidebar help); assumes the
@@ -509,8 +521,59 @@ for w in result.warnings:
 
 m_strategy = compute_metrics(result.equity, "Strategy")
 m_pretax = compute_metrics(result_pretax.equity, "Pre-tax") if result_pretax is not None else None
-m_benchmark = compute_metrics(result.benchmark, f"{universe_name} ({bench_ticker})") \
-    if not result.benchmark.empty else {}
+
+# --- NSE Total Return Index benchmarks (dividends included, like the
+# strategy's adjusted prices). The Yahoo price index is kept for the regime
+# filter only.
+tri = load_tri_benchmarks(use_seed_only=use_seed_only)
+tri_last = tri.index.max() if not tri.empty else None
+
+
+def _rebase_tri(col: str) -> pd.Series:
+    if tri.empty or col not in tri.columns:
+        return pd.Series(dtype=float)
+    s = tri[col].dropna()
+    eq_idx = result.equity.index
+    s = s.reindex(s.index.union(eq_idx)).ffill().reindex(eq_idx)
+    s = s[s.index <= s.dropna().index.max()].dropna() if s.notna().any() else s.dropna()
+    s = s[s.index <= tri_last]
+    if s.empty:
+        return s
+    return s / s.iloc[0] * cfg.capital
+
+
+mom30_eq = _rebase_tri("nifty200_momentum30_tri")
+n200_tri_eq = _rebase_tri("nifty200_tri") if universe_name == "Nifty 200" else pd.Series(dtype=float)
+if not n200_tri_eq.empty:
+    bench_main, bench_label = n200_tri_eq, "Nifty 200 TRI"
+else:
+    bench_main, bench_label = result.benchmark, f"{universe_name} ({bench_ticker})"
+m_benchmark = compute_metrics(bench_main, bench_label) if not bench_main.empty else {}
+m_mom30 = compute_metrics(mom30_eq, "Nifty200 Momentum 30 TRI") if not mom30_eq.empty else {}
+
+
+def _years(s: pd.Series) -> float:
+    return max((s.index[-1] - s.index[0]).days / 365.25, 1e-9)
+
+
+def _cagr(final: float, years: float) -> float:
+    return ((final / cfg.capital) ** (1 / years) - 1) * 100 if final > 0 else -100.0
+
+
+# "Buy an index fund instead": TRI minus the fund's annual cost, taxed once
+# when sold at the end (long-term rates after 12 months, with the exemption).
+mom30_fund_after_tax = mom30_fund_cagr_after_tax = None
+if not mom30_eq.empty:
+    yrs_idx = (mom30_eq.index - mom30_eq.index[0]).days / 365.25
+    mom30_fund_eq = mom30_eq * (1 - fund_cost_pct / 100) ** yrs_idx
+    gain = mom30_fund_eq.iloc[-1] - cfg.capital
+    held = _years(mom30_fund_eq)
+    fund_tax = (max(0.0, gain - 1_25_000) * 0.125 if held > 1 else max(0.0, gain) * 0.20) * 1.04
+    mom30_fund_after_tax = mom30_fund_eq.iloc[-1] - fund_tax
+    mom30_fund_cagr_after_tax = _cagr(mom30_fund_after_tax, held)
+strat_liq = result.summary.get("final_value_after_liquidation_tax", m_strategy["final_value"]) \
+    if cfg.model_tax else m_strategy["final_value"]
+strat_cagr_liq = _cagr(strat_liq, _years(result.equity))
 
 # --- Performance Comparison: 3 columns
 st.header("📊 Performance Comparison")
@@ -519,7 +582,7 @@ st.caption(
     f"Tax: **{'modelled' if cfg.model_tax else 'not modelled'}** · "
     f"Regime filter: **{'on' if cfg.use_regime_filter else 'off'}**"
 )
-col1, col2, col3 = st.columns(3)
+col1, col2, col3, col4 = st.columns(4)
 
 with col1:
     st.subheader("🎯 Strategy" + (" (after tax)" if cfg.model_tax else ""))
@@ -532,11 +595,12 @@ with col1:
     st.metric("Final Value", f"₹{m_strategy['final_value']:,.0f}")
     if cfg.model_tax:
         st.metric("Final value if fully sold today (after tax)",
-                  f"₹{result.summary['final_value_after_liquidation_tax']:,.0f}")
+                  f"₹{result.summary['final_value_after_liquidation_tax']:,.0f}",
+                  delta=f"{strat_cagr_liq:+.2f}% CAGR", delta_color="off")
         st.caption(f"Tax paid over the backtest: ₹{result.summary['tax_paid']:,.0f}")
 
 with col2:
-    st.subheader(f"📉 {universe_name} Benchmark")
+    st.subheader(f"📉 {bench_label}")
     if m_benchmark:
         st.metric("Total Return", f"{m_benchmark['total_return_pct']:+.2f}%")
         st.metric("CAGR", f"{m_benchmark['cagr_pct']:+.2f}%")
@@ -547,31 +611,54 @@ with col2:
         st.info("No benchmark data available.")
 
 with col3:
-    st.subheader("🏆 Strategy vs Benchmark")
-    if m_benchmark:
-        st.metric("Excess Return",
-                  f"{m_strategy['total_return_pct'] - m_benchmark['total_return_pct']:+.2f}pp")
-        st.metric("Excess CAGR",
-                  f"{m_strategy['cagr_pct'] - m_benchmark['cagr_pct']:+.2f}pp")
-        st.metric("Sharpe vs Bench",
-                  f"{m_strategy['sharpe'] - m_benchmark['sharpe']:+.2f}")
-        st.metric("DD vs Bench",
-                  f"{m_strategy['max_drawdown_pct'] - m_benchmark['max_drawdown_pct']:+.2f}pp")
-        st.metric("Total Trades", f"{len(result.trades):,}")
+    st.subheader("🚀 Nifty200 Momentum 30 TRI")
+    if m_mom30:
+        st.metric("Total Return", f"{m_mom30['total_return_pct']:+.2f}%")
+        st.metric("CAGR", f"{m_mom30['cagr_pct']:+.2f}%")
+        st.metric("Sharpe Ratio", f"{m_mom30['sharpe']:.2f}")
+        st.metric("Max Drawdown", f"{m_mom30['max_drawdown_pct']:.2f}%")
+        st.metric("Final Value", f"₹{m_mom30['final_value']:,.0f}")
+        st.metric(f"As an index fund ({fund_cost_pct:.2f}% cost), sold today after tax",
+                  f"₹{mom30_fund_after_tax:,.0f}",
+                  delta=f"{mom30_fund_cagr_after_tax:+.2f}% CAGR", delta_color="off")
     else:
-        st.info("No benchmark to compare against.")
+        st.info("Momentum 30 TRI data not available.")
+
+with col4:
+    st.subheader("🏆 Strategy vs Benchmarks")
+    if m_benchmark:
+        st.metric(f"Excess CAGR vs {bench_label}",
+                  f"{m_strategy['cagr_pct'] - m_benchmark['cagr_pct']:+.2f}pp")
+    if m_mom30:
+        st.metric("Excess CAGR vs Momentum 30 TRI",
+                  f"{m_strategy['cagr_pct'] - m_mom30['cagr_pct']:+.2f}pp")
+        st.metric("Sold today, after tax: strategy − index fund",
+                  f"{strat_cagr_liq - mom30_fund_cagr_after_tax:+.2f}pp CAGR",
+                  help="The like-for-like test: strategy after all tax (paid and still owed) "
+                       "vs holding a Momentum 30 index fund for the same period, after its "
+                       "annual cost and long-term tax on sale.")
+        st.metric("Max DD vs Momentum 30",
+                  f"{m_strategy['max_drawdown_pct'] - m_mom30['max_drawdown_pct']:+.2f}pp")
+    st.metric("Total Trades", f"{len(result.trades):,}")
+
+if tri_last is not None and tri_last < result.equity.index[-1]:
+    st.caption(f"ℹ️ NSE Total Return Index data available through {tri_last.date()}; "
+               "benchmark lines stop there.")
 
 # --- Portfolio value chart
 st.header("📈 Portfolio Value")
 st.plotly_chart(
-    portfolio_value_chart(result.equity, result.benchmark, universe_name),
-    use_container_width=True,
+    portfolio_value_chart(result.equity, bench_main, universe_name,
+                          extra={"Nifty200 Momentum 30 TRI": mom30_eq},
+                          benchmark_label=bench_label),
+    width="stretch",
 )
 
 # --- Drawdown chart
 st.plotly_chart(
-    drawdown_chart(result.equity, result.benchmark),
-    use_container_width=True,
+    drawdown_chart(result.equity, bench_main,
+                   extra={"Momentum 30 TRI": mom30_eq}, benchmark_label=bench_label),
+    width="stretch",
 )
 
 # --- Yearly returns
@@ -580,22 +667,29 @@ yearly = yearly_breakdown(result.equity)
 if not yearly.empty:
     col_a, col_b = st.columns([2, 1])
     with col_a:
-        st.plotly_chart(yearly_returns_chart(yearly), use_container_width=True)
+        st.plotly_chart(yearly_returns_chart(yearly), width="stretch")
     with col_b:
-        st.dataframe(yearly, hide_index=True, use_container_width=True)
+        st.dataframe(yearly, hide_index=True, width="stretch")
+    y_cmp = yearly[["year", "return_pct"]].rename(columns={"return_pct": "strategy_after_tax_pct"})
     if result_pretax is not None:
         y_pre = yearly_breakdown(result_pretax.equity)[["year", "return_pct"]].rename(
-            columns={"return_pct": "pre_tax_pct"})
-        y_cmp = y_pre.merge(yearly[["year", "return_pct"]].rename(columns={"return_pct": "after_tax_pct"}), on="year")
-        st.caption("Before vs after tax (tax for each financial year is paid in the following April):")
-        st.dataframe(y_cmp, hide_index=True, use_container_width=True)
+            columns={"return_pct": "strategy_pre_tax_pct"})
+        y_cmp = y_pre.merge(y_cmp, on="year")
+    for lbl, ser in ((bench_label, bench_main), ("momentum30_tri", mom30_eq)):
+        if ser is not None and not ser.empty:
+            yb = yearly_breakdown(ser)[["year", "return_pct"]].rename(
+                columns={"return_pct": f"{lbl.lower().replace(' ', '_')}_pct"})
+            y_cmp = y_cmp.merge(yb, on="year", how="left")
+    st.caption("Strategy vs benchmarks by calendar year. Strategy tax for each financial "
+               "year is paid in the following April; index returns are before any tax.")
+    st.dataframe(y_cmp, hide_index=True, width="stretch")
 
 # --- Tax
 if cfg.model_tax and not result.tax_log.empty:
     st.header("🧾 Capital-Gains Tax by Financial Year")
     tl = result.tax_log.copy()
     tl["paid_on"] = pd.to_datetime(tl["paid_on"]).dt.date
-    st.dataframe(tl, hide_index=True, use_container_width=True)
+    st.dataframe(tl, hide_index=True, width="stretch")
     st.caption(
         f"Total paid: ₹{result.summary['tax_paid']:,.0f}. Tax still owed if the "
         f"current portfolio were sold today: ₹{result.summary['liquidation_tax_estimate']:,.0f}. "
@@ -616,17 +710,27 @@ rolls = {
     "5Y": rolling_annualized_returns(result.equity, 5.0),
 }
 bench_rolls_3y = (
-    rolling_annualized_returns(result.benchmark, 3.0)
-    if not result.benchmark.empty
+    rolling_annualized_returns(bench_main, 3.0)
+    if not bench_main.empty
     else pd.Series(dtype=float)
 )
 
-# Summary table — windows across columns, percentiles down rows
+mom30_rolls = {
+    k: rolling_annualized_returns(mom30_eq, y) if not mom30_eq.empty else pd.Series(dtype=float)
+    for k, y in (("1Y", 1.0), ("3Y", 3.0), ("5Y", 5.0))
+}
+
+# Summary table — one row per series and window
 summary_rows = []
 for label, s in rolls.items():
     summ = summarize_rolling_returns(s)
-    summ["window"] = label
+    summ["window"] = f"Strategy {label}"
     summary_rows.append(summ)
+for label, s in mom30_rolls.items():
+    if not s.empty:
+        summ = summarize_rolling_returns(s)
+        summ["window"] = f"Momentum 30 TRI {label}"
+        summary_rows.append(summ)
 
 if any(r.get("n_windows", 0) > 0 for r in summary_rows):
     summ_df = pd.DataFrame(summary_rows)
@@ -635,7 +739,7 @@ if any(r.get("n_windows", 0) > 0 for r in summary_rows):
     display_cols = [c for c in display_cols if c in summ_df.columns]
     st.dataframe(
         summ_df[display_cols],
-        hide_index=True, use_container_width=True,
+        hide_index=True, width="stretch",
         column_config={
             "n_windows": st.column_config.NumberColumn("n_windows", format="%d"),
             "min": st.column_config.NumberColumn("min", format="%.2f%%"),
@@ -651,12 +755,15 @@ if any(r.get("n_windows", 0) > 0 for r in summary_rows):
     )
 
     st.plotly_chart(
-        rolling_returns_timeseries_chart(rolls, bench_rolls_3y, "3Y"),
-        use_container_width=True,
+        rolling_returns_timeseries_chart(
+            rolls, bench_rolls_3y, "3Y",
+            extra_rolls={"Momentum 30 TRI 3Y": mom30_rolls["3Y"],
+                         "Momentum 30 TRI 5Y": mom30_rolls["5Y"]}),
+        width="stretch",
     )
     st.plotly_chart(
         rolling_returns_distribution_chart(rolls),
-        use_container_width=True,
+        width="stretch",
     )
     st.caption(
         "**Reading the chart:** the time-series line is the annualized return "
@@ -677,7 +784,7 @@ if not result.cash.empty:
     deployed = ((1 - result.cash / result.equity) * 100).clip(lower=0, upper=100).fillna(0)
 else:
     deployed = capital_deployment_series(result.equity, result.holdings_log)
-st.plotly_chart(capital_deployment_chart(deployed), use_container_width=True)
+st.plotly_chart(capital_deployment_chart(deployed), width="stretch")
 _reason = ("the regime filter, " if cfg.use_regime_filter else "") + "waiting for the next-day fill, or too few qualifying stocks"
 st.caption(
     f"Strategy was more than half invested on {(deployed > 50).sum()} of {len(deployed)} days "
@@ -706,7 +813,21 @@ elif ns.get("target_symbols"):
         f"{len(ns['target_symbols'])} stocks at the next rebalance:"
     )
     next_df = pd.DataFrame(ns["target_symbols"])
-    st.dataframe(next_df, hide_index=True, use_container_width=True)
+    st.dataframe(next_df, hide_index=True, width="stretch")
+    st.caption(
+        "mom_signal_pct = price_1m_ago ÷ price_12m_ago − 1 (12-month return, skipping the "
+        "latest month). Prices are dividend/split-adjusted, so they can be lower than the "
+        "prices printed on old charts. `rank` counts only stocks that pass the filters."
+    )
+    if ns.get("next_in_line"):
+        with st.expander("Next in line (just missed the cut)"):
+            st.dataframe(pd.DataFrame(ns["next_in_line"]), hide_index=True, width="stretch")
+    if pd.Timestamp(ns["as_of"]) != pd.Timestamp(ns["as_of"]) + pd.offsets.BMonthEnd(0):
+        st.info(
+            "ℹ️ This list is based on the latest close, which is **not** a month-end. "
+            "The strategy only trades on the last trading day of the month; until then "
+            "this is a preview and can still change."
+        )
 else:
     st.info("No signal data available.")
 
@@ -715,7 +836,7 @@ st.header("📦 Current Positions (end of backtest)")
 if not result.final_positions.empty:
     pos = result.final_positions.copy()
     pos = pos.sort_values("pnl_pct", ascending=False)
-    st.dataframe(pos, hide_index=True, use_container_width=True)
+    st.dataframe(pos, hide_index=True, width="stretch")
     total_invested = pos["invested"].sum()
     total_current = pos["current_value"].sum()
     total_pnl = pos["unrealized_pnl"].sum()
@@ -746,7 +867,7 @@ if not enriched_trades.empty:
     st.dataframe(
         recent[display_cols],
         hide_index=True,
-        use_container_width=True,
+        width="stretch",
         column_config={
             "pnl_pct": st.column_config.NumberColumn("pnl_pct", format="%.2f%%"),
             "entry_price": st.column_config.NumberColumn("entry_price", format="%.2f"),

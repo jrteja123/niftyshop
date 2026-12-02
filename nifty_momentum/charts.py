@@ -16,10 +16,15 @@ COLOR_GREEN = "#66BB6A"
 COLOR_RED = "#EF5350"
 
 
+EXTRA_COLORS = ["#EF5350", "#AB47BC", "#26A69A"]
+
+
 def portfolio_value_chart(
     strategy_eq: pd.Series,
     benchmark_eq: pd.Series,
     universe_name: str,
+    extra: dict | None = None,
+    benchmark_label: str | None = None,
 ) -> go.Figure:
     """Portfolio value over time — strategy vs benchmark, both rebased."""
     fig = go.Figure()
@@ -31,9 +36,15 @@ def portfolio_value_chart(
     if benchmark_eq is not None and benchmark_eq.notna().any():
         fig.add_trace(go.Scatter(
             x=benchmark_eq.index, y=benchmark_eq.values,
-            mode="lines", name=f"{universe_name} Benchmark",
+            mode="lines", name=benchmark_label or f"{universe_name} Benchmark",
             line=dict(color=COLOR_BENCHMARK, width=2, dash="dash"),
         ))
+    for i, (name, s_) in enumerate((extra or {}).items()):
+        if s_ is not None and s_.notna().any():
+            fig.add_trace(go.Scatter(
+                x=s_.index, y=s_.values, mode="lines", name=name,
+                line=dict(color=EXTRA_COLORS[i % len(EXTRA_COLORS)], width=2, dash="dot"),
+            ))
     fig.update_layout(
         title="Portfolio Value Over Time",
         xaxis_title="Date", yaxis_title="Portfolio Value (₹)",
@@ -44,7 +55,8 @@ def portfolio_value_chart(
     return fig
 
 
-def drawdown_chart(strategy_eq: pd.Series, benchmark_eq: pd.Series) -> go.Figure:
+def drawdown_chart(strategy_eq: pd.Series, benchmark_eq: pd.Series,
+                   extra: dict | None = None, benchmark_label: str = "Benchmark") -> go.Figure:
     """Underwater curve — % below all-time-high."""
     def underwater(s: pd.Series) -> pd.Series:
         peak = s.cummax()
@@ -60,9 +72,15 @@ def drawdown_chart(strategy_eq: pd.Series, benchmark_eq: pd.Series) -> go.Figure
     if benchmark_eq is not None and benchmark_eq.notna().any():
         fig.add_trace(go.Scatter(
             x=benchmark_eq.index, y=underwater(benchmark_eq).values,
-            mode="lines", name="Benchmark",
+            mode="lines", name=benchmark_label,
             line=dict(color=COLOR_BENCHMARK, width=2, dash="dash"),
         ))
+    for i, (name, s_) in enumerate((extra or {}).items()):
+        if s_ is not None and s_.notna().any():
+            fig.add_trace(go.Scatter(
+                x=s_.dropna().index, y=underwater(s_.dropna()).values, mode="lines", name=name,
+                line=dict(color=EXTRA_COLORS[i % len(EXTRA_COLORS)], width=2, dash="dot"),
+            ))
     fig.update_layout(
         title="Drawdown — How Far Below Peak",
         xaxis_title="Date", yaxis_title="Drawdown (%)",
@@ -96,6 +114,7 @@ def rolling_returns_timeseries_chart(
     rolls_by_window: dict[str, pd.Series],
     benchmark_rolls: pd.Series | None = None,
     window_label_for_benchmark: str = "3Y",
+    extra_rolls: dict | None = None,
 ) -> go.Figure:
     """Plot strategy rolling annualized returns over time for multiple windows.
 
@@ -119,6 +138,12 @@ def rolling_returns_timeseries_chart(
             name=f"Benchmark {window_label_for_benchmark}",
             line=dict(color=COLOR_BENCHMARK, width=2, dash="dash"),
         ))
+    for i, (name, s_) in enumerate((extra_rolls or {}).items()):
+        if s_ is not None and not s_.empty:
+            fig.add_trace(go.Scatter(
+                x=s_.index, y=s_.values, mode="lines", name=name,
+                line=dict(color=EXTRA_COLORS[i % len(EXTRA_COLORS)], width=2, dash="dot"),
+            ))
     fig.add_hline(y=0, line_dash="dot", line_color="gray", opacity=0.5)
     fig.update_layout(
         title="Rolling Annualized Returns — What CAGR Would Each Start Date Have Earned?",
