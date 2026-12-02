@@ -78,10 +78,12 @@ universe_name = st.sidebar.selectbox(
 
 _pit_path = UNIVERSE_DIR / "history" / f"{UNIVERSE_CONFIG[universe_name][0].replace('ind_', '').replace('list.csv', '')}_pit.csv"
 _universe_methods = [
-    "Point-in-time proxy (recommended)",
+    "Point-in-time proxy (approximation)",
     "Today's constituents (survivorship-biased)",
 ]
 if _pit_path.exists():
+    # Official membership history rebuilt from NSE's index-change notices.
+    # When it exists it is the default and the liquidity proxy is not used.
     _universe_methods.insert(0, "Point-in-time CSV (official history)")
 universe_method = st.sidebar.selectbox(
     "Universe membership",
@@ -96,8 +98,10 @@ universe_method = st.sidebar.selectbox(
         "official list is used.\n\n"
         "Today's constituents: uses the current list for the whole history "
         "(v5 behaviour). Inflates returns.\n\n"
-        f"Point-in-time CSV: appears if {_pit_path.name} exists in "
-        "universes/history/ with columns effective_date,symbol."
+        f"Point-in-time CSV (official history): the real index membership on "
+        f"every date, rebuilt from NSE's index-change notices "
+        f"(universes/history/{_pit_path.name}), including stocks that later "
+        "left the index, merged or delisted. Used by default when the file exists."
     ),
 )
 if universe_name == "Nifty 500" and universe_method.startswith("Point-in-time proxy"):
@@ -301,14 +305,21 @@ st.markdown(
 with st.expander("⚠️ Backtest caveats — read before trusting results"):
     st.markdown(
         """
-        - **Survivorship bias (reduced, not removed):** the point-in-time
-          proxy stops the backtest from buying stocks before they were large
-          and liquid enough to be in the index. But the price seed only holds
-          *today's* Nifty 500, so stocks that later collapsed or delisted are
-          still missing. Treat results as an **upper bound**.
-        - **Proxy ≠ official index:** membership is ranked by traded value,
-          not free-float market cap, so it differs from the real Nifty 200 by
-          a few dozen names at any time.
+        - **Universe:** with *Point-in-time CSV (official history)* (Nifty
+          200), each rebalance picks only from the stocks that were in the
+          official index on that date, rebuilt from NSE's index-change notices
+          since Sep 2021. Every former member is in the price data, including
+          HDFC, MINDTREE, ICICI Securities and Tata Motors DVR (delisted; NSE
+          prices). A holding that is delisted is closed at its last traded
+          price. Before Sep 2021 the history file has no rows, so start dates
+          before Oct 2022 (12-month warm-up) only partly benefit.
+        - **Proxy (fallback):** ranks by traded value, not free-float market
+          cap, so it differs from the real index by a few dozen names, and it
+          only knows stocks in the price seed.
+        - **Demergers:** Yahoo doesn't adjust for spin-offs (Reliance/Jio
+          Financial, ITC/ITC Hotels, Tata Motors CV, Vedanta, ...). The seed
+          back-adjusts them (universes/history/corporate_action_adjustments.csv)
+          and every top-up re-applies the adjustment.
         - **Benchmarks:** Nifty 200 and Nifty200 Momentum 30 use NSE's Total
           Return Index (dividends reinvested), matching the strategy's
           dividend-adjusted prices. For Nifty 50 / 500 the Yahoo price index
@@ -423,7 +434,13 @@ with st.spinner(f"Loading {universe_name} universe..."):
         membership_df = pd.read_csv(_pit_path)
         membership_df["symbol"] = membership_df["symbol"].astype(str).str.strip()
         membership_df.loc[~membership_df["symbol"].str.endswith(".NS"), "symbol"] += ".NS"
-        symbols = sorted(set(membership_df["symbol"]))
+        symbols = set(membership_df["symbol"])
+        if pd.Timestamp(warm_start_str) < pd.to_datetime(membership_df["effective_date"]).min():
+            # Years before the official history: the engine falls back to the
+            # liquidity proxy, which needs the wider candidate pool.
+            seed_syms = set(seed_df["symbol"].unique()) if not seed_df.empty else set()
+            symbols |= set(pool["yf_symbol"]) | seed_syms
+        symbols = sorted(symbols)
     else:
         symbols = universe["yf_symbol"].tolist()
 
@@ -801,6 +818,12 @@ if cfg.universe_mode == "liquidity_proxy":
     )
 elif cfg.universe_mode == "current":
     st.caption(f"Picked from the official **{universe_name}** list (today's constituents).")
+elif cfg.universe_mode == "pit":
+    st.caption(
+        f"Picked from the latest row of the official membership history (or the "
+        f"official **{universe_name}** CSV if it is newer). Add each NSE review to "
+        "universes/history/ when it is announced."
+    )
 ns = result.next_signal
 if ns.get("in_cash"):
     st.warning(

@@ -1,5 +1,16 @@
 """
-strategy.py — v6 Momentum Strategy engine.
+strategy.py — v7 Momentum Strategy engine.
+
+v7 (2 Dec 2026)
+---------------
+- "pit" universe uses the official Nifty 200 history rebuilt from NSE's
+  index-change notices (universes/history/nifty200_pit.csv). If the official
+  constituent CSV is newer than the history's last row, it is used from its
+  effective date (with a warning), so live signals follow today's list.
+- Holdings in a stock whose prices end (merged or delisted, e.g. HDFC,
+  MINDTREE) are closed at the last traded price at the next rebalance
+  ("DELISTED_EXIT") instead of staying unsellable.
+
 
 Pure functions, no Streamlit dependencies. The Streamlit app calls
 run_backtest() with parameters; this module returns structured results
@@ -555,6 +566,31 @@ def run_backtest(
             warnings_out.append("PIT universe requested but no membership table supplied; using current list.")
         else:
             universe_schedule = build_pit_membership(membership)
+            # Before the history's first row (30 Sep 2021 for Nifty 200) there is
+            # no official membership: use the liquidity proxy for those dates
+            # rather than projecting the 2021 list backwards (look-ahead).
+            first_eff = universe_schedule[0][0]
+            if all_dates.min() < first_eff:
+                adv_pv = pv("adv_liq").reindex(all_dates)
+                proxy = [x for x in build_liquidity_membership(adv_pv, int(cfg.universe_size)) if x[0] < first_eff]
+                if proxy:
+                    universe_schedule = proxy + universe_schedule
+                    if pd.Timestamp(cfg.start_date or all_dates.min()) < first_eff:
+                        warnings_out.append(
+                            f"Official membership history starts {first_eff.date()}; earlier "
+                            "rebalances use the liquidity proxy.")
+            # If the official constituent CSV is newer than the last row of the
+            # history file (a review the history hasn't been updated for), use
+            # it from its effective date so live signals follow today's list.
+            if current_members and current_members_effective is not None:
+                eff = pd.Timestamp(current_members_effective)
+                last_eff, last_mem = universe_schedule[-1]
+                if eff > last_eff and frozenset(current_members) != last_mem:
+                    universe_schedule.append((eff, frozenset(current_members)))
+                    warnings_out.append(
+                        f"Official constituent list differs from the last row of the "
+                        f"point-in-time history ({last_eff.date()}); using the official list "
+                        f"from {eff.date()}. Add the new review to the history file.")
 
     # ---- simulation window
     start = pd.Timestamp(cfg.start_date) if cfg.start_date is not None else all_dates.min()
@@ -620,6 +656,19 @@ def run_backtest(
         v = frame.at[d, sym] if sym in frame.columns else np.nan
         return float(v) if pd.notna(v) and v > 0 else np.nan
 
+    # Stocks whose price history ends well before the data does (merged or
+    # delisted: HDFC, MINDTREE, ...). A holding in one of them is closed at its
+    # last traded price instead of being stuck unsellable forever (holders
+    # received the acquirer's shares at that value).
+    _last_bar = close_raw.apply(lambda s: s.last_valid_index())
+    _ended_before = all_dates[max(0, len(all_dates) - 6)]
+
+    def delisted_px(sym, d) -> float:
+        lb = _last_bar.get(sym)
+        if lb is None or pd.isna(lb) or lb >= _ended_before or lb >= d:
+            return np.nan
+        return float(close_raw.at[lb, sym])
+
     def do_buy(sym, sh, px, d, label, signal_date):
         nonlocal cash
         cost_ps = px * (1 + c_half)
@@ -676,6 +725,10 @@ def run_backtest(
                 continue
             px = exec_px(sym, d, at_open)
             if np.isnan(px):
+                dpx = delisted_px(sym, d)
+                if not np.isnan(dpx):
+                    do_sell(sym, shares_of(sym), dpx, d, "DELISTED_EXIT", sig)
+                    continue
                 pending_exits[sym] = "SELL"     # no bar today; retry next day
                 continue
             do_sell(sym, shares_of(sym), px, d, "SELL", sig)
@@ -743,6 +796,8 @@ def run_backtest(
                     pending_exits.pop(sym, None)
                     continue
                 px = exec_px(sym, d, True)
+                if np.isnan(px) and not np.isnan(delisted_px(sym, d)):
+                    px, reason = delisted_px(sym, d), "DELISTED_EXIT"
                 if not np.isnan(px):
                     do_sell(sym, shares_of(sym), px, d, reason, d)
                     pending_exits.pop(sym, None)

@@ -72,6 +72,57 @@ _FETCH_MISSES: dict = {}
 _MISS_TTL_SEC = 60 * 60  # retry after an hour (Yahoo usually catches up)
 
 
+HISTORY_DIR = UNIVERSE_DIR / "history"
+DELISTED_CSV = HISTORY_DIR / "delisted.csv"
+CORP_ADJ_CSV = HISTORY_DIR / "corporate_action_adjustments.csv"
+
+
+def _csv_or_empty(path: Path, cols: list[str]) -> pd.DataFrame:
+    try:
+        return pd.read_csv(path) if path.exists() else pd.DataFrame(columns=cols)
+    except Exception:
+        return pd.DataFrame(columns=cols)
+
+
+def frozen_symbols() -> set[str]:
+    """yf symbols whose seed history comes from NSE (delisted, merged, or
+    missing on Yahoo). They are never topped up from Yahoo: Yahoo has no
+    history for them, or would splice a different listing onto the series."""
+    df = _csv_or_empty(DELISTED_CSV, ["symbol"])
+    return {str(s).strip() + ".NS" for s in df["symbol"]}
+
+
+def apply_corporate_adjustments(df: pd.DataFrame) -> pd.DataFrame:
+    """Back-adjust prices for demergers, which Yahoo does not adjust.
+
+    corporate_action_adjustments.csv has one row per event: symbol, ex_date,
+    factor (parent's ex-date value as a fraction of the previous close).
+    Bars before ex_date are multiplied by factor, so a holder's return across
+    the ex-date includes the value of the spun-off shares (as NSE's total
+    return indices do). Applied to every fresh Yahoo download BEFORE it is
+    merged into the seed, so top-ups can't reintroduce the artificial gap."""
+    adj = _csv_or_empty(CORP_ADJ_CSV, ["symbol", "ex_date", "factor"])
+    if adj.empty or df is None or df.empty:
+        return df
+    df = df.copy()
+    for _, r in adj.iterrows():
+        sym = str(r["symbol"]).strip() + ".NS"
+        ex, f = pd.Timestamp(r["ex_date"]), float(r["factor"])
+        g = df[df["symbol"] == sym].sort_values("date")
+        before, after = g[g["date"] < ex], g[g["date"] >= ex]
+        if before.empty or after.empty:
+            continue
+        # Only if the fresh data still shows the jump: if Yahoo has since
+        # adjusted the event itself, re-applying would create a fake gap.
+        jump = float(after["close"].iloc[0] / before["close"].iloc[-1])
+        if abs(jump / f - 1) > 0.15:
+            continue
+        m = (df["symbol"] == sym) & (df["date"] < ex)
+        for c in ("open", "high", "low", "close"):
+            df.loc[m, c] = df.loc[m, c] * f
+    return df
+
+
 def _recently_missed(sym: str, target: pd.Timestamp) -> bool:
     hit = _FETCH_MISSES.get(sym)
     return bool(hit and hit[0] >= target and (__import__("time").time() - hit[1]) < _MISS_TTL_SEC)
@@ -435,9 +486,10 @@ def get_prices(
     # settled (see _yf_end). Otherwise every run during market hours, or
     # before Yahoo publishes the close, would re-download the same empty gap.
     settled_ts = min(end_ts, _last_settled_session(end))
+    frozen = frozen_symbols()
     for sym in symbols:
         last = latest_per_symbol.get(sym)
-        if _recently_missed(sym, settled_ts):
+        if sym in frozen or _recently_missed(sym, settled_ts):
             continue
         if last is None:
             # Never cached -> need full range from start
@@ -514,7 +566,7 @@ def get_prices(
                     _FETCH_MISSES[sym_] = (settled_ts, now_)
 
         if delta_frames:
-            delta = pd.concat(delta_frames, ignore_index=True)
+            delta = apply_corporate_adjustments(pd.concat(delta_frames, ignore_index=True))
             # Merge into seed and persist
             full_seed = seed if not seed.empty else pd.DataFrame(
                 columns=["date", "open", "high", "low", "close", "volume", "symbol"]

@@ -1,0 +1,15 @@
+symbol,ex_date,factor,type,note
+GMRAIRPORT,2022-01-07,0.94824,demerger,GMR Power & Urban Infra demerged
+SANOFI,2024-06-13,0.625456,demerger,Sanofi Consumer Healthcare demerged
+SCI,2023-03-31,0.775798,demerger,Shipping Corp Land and Assets demerged
+HEG,2026-09-07,0.35702,demerger,"HEG demerger (NSE corporate action adjustment, Sep 2026)"
+ABFRL,2025-05-22,0.334077,demerger,Aditya Birla Lifestyle Brands demerged
+TMPV,2025-10-14,0.605373,demerger,Tata Motors CV business demerged (TMCV)
+VEDL,2026-04-30,0.351021,demerger,Vedanta demerged into 5 companies
+CDSL,2017-07-03,0.5,bonus/split missing in Yahoo,"open/prev 0.500, close/prev 0.501"
+CGCL,2024-01-01,0.25,bonus/split missing in Yahoo,"open/prev 0.248, close/prev 0.252"
+CONCOR,2025-01-01,0.8,bonus/split missing in Yahoo,"open/prev 0.799, close/prev 0.791"
+GPIL,2024-01-01,0.2,bonus/split missing in Yahoo,"open/prev 0.200, close/prev 0.205"
+MOTILALOFS,2024-01-01,0.25,bonus/split missing in Yahoo,"open/prev 0.250, close/prev 0.254"
+TRENT,2026-01-01,0.666667,bonus/split missing in Yahoo,"open/prev 0.667, close/prev 0.670"
+MOTHERSON,2022-01-14,1.285503,manual fix,Yahoo over-adjusted pre-demerger (MSWIL) history: fake +35% jump on 14 Jan 2022

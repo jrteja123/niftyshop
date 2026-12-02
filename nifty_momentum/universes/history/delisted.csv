@@ -1,0 +1,10 @@
+symbol,last_date,price_source,note
+HDFC,2023-07-12,NSE,Merged into HDFCBANK (25 HDFCBANK per 42 HDFC); left Nifty 200 13-Jul-2023
+MINDTREE,2022-11-22,NSE,Merged into LTIMindtree; left Nifty 200 30-Sep-2022
+ISEC,2024-03-28,NSE,Delisted after merger into ICICIBANK; left Nifty 200 31-Mar-2023
+TATAMTRDVR,2024-08-29,NSE,DVR shares cancelled for Tata Motors ordinary shares; left Nifty 200 30-Aug-2024
+DHANI,2025-10-27,NSE,No Yahoo history; left Nifty 200 31-Mar-2022
+GSPL,2026-05-11,NSE,Yahoo has only the last bar; left Nifty 200 31-Mar-2023
+PEL,2025-09-22,NSE,Merged into Piramal Finance (PIRAMALFIN); left Nifty 200 30-Sep-2024
+GUJGASLTD,,NSE,Still listed but missing on Yahoo; seed history from NSE is not topped up; left Nifty 200 30-Sep-2024
+JBCHEPHARM,2026-07-16,Yahoo,Yahoo history ends 16-Jul-2026; earlier bars kept from the previous seed; not a Nifty 200 member
