@@ -344,6 +344,54 @@ def fetch_provisional_bars(symbols: list[str], day: pd.Timestamp) -> pd.DataFram
     return out[out["symbol"].isin(symbols)]
 
 
+
+# How much history to re-download whenever a stock is topped up. Must cover
+# the momentum lookback (252 trading days ~ 365 calendar days) plus the
+# 20-day filters, with margin.
+REFRESH_DAYS = 400
+
+
+def merge_with_readjustment(seed: pd.DataFrame, fresh: pd.DataFrame) -> pd.DataFrame:
+    """Merge freshly downloaded bars into the seed, keeping each symbol's
+    price series on ONE adjustment basis.
+
+    For every symbol in `fresh`:
+      * rows inside the fresh window are replaced by the fresh rows;
+      * older rows are rescaled by fresh/old close measured where the two
+        overlap (median of the first 5 common dates), so dividends, splits
+        and bonuses since the seed was built don't create artificial jumps.
+        For split-like factors (< 0.8 or > 1.25) volume is scaled inversely,
+        as yfinance does.
+    """
+    if seed is None or seed.empty:
+        return fresh.drop_duplicates(subset=["date", "symbol"], keep="last").reset_index(drop=True)
+    cols = ["date", "open", "high", "low", "close", "volume", "symbol"]
+    fresh = fresh[cols].drop_duplicates(subset=["date", "symbol"], keep="last")
+    touched = set(fresh["symbol"])
+    keep = seed[~seed["symbol"].isin(touched)]
+    parts = [keep]
+    for sym, f in fresh.groupby("symbol"):
+        old = seed[seed["symbol"] == sym]
+        if old.empty:
+            parts.append(f)
+            continue
+        f_start = f["date"].min()
+        common = old.merge(f[["date", "close"]], on="date", suffixes=("", "_new"))
+        common = common[(common["close"] > 0) & (common["close_new"] > 0)].sort_values("date")
+        before = old[old["date"] < f_start].copy()
+        if not common.empty and not before.empty:
+            ratio = float((common["close_new"] / common["close"]).head(5).median())
+            if abs(ratio - 1) > 0.0005:
+                for c in ("open", "high", "low", "close"):
+                    before[c] = before[c] * ratio
+                if ratio < 0.8 or ratio > 1.25:
+                    before["volume"] = before["volume"] / ratio
+        parts.append(before)
+        parts.append(f)
+    out = pd.concat(parts, ignore_index=True)
+    return out[cols].sort_values(["symbol", "date"]).reset_index(drop=True)
+
+
 def get_prices(
     symbols: list[str],
     start: str,
@@ -438,8 +486,16 @@ def get_prices(
         new_group = [k for k in symbols_to_fetch if k not in latest_per_symbol]
 
         delta_frames = []
+        # Re-download a full momentum window (not just the missing days):
+        # Yahoo re-adjusts ALL past prices after every dividend, split or
+        # bonus, so appending only new days to old, differently-adjusted
+        # history corrupts the 12-month momentum ratio.
+        gap_fetch_start = None
+        if gap_group:
+            gap_fetch_start = (pd.Timestamp(min(gap_group.values()))
+                               - pd.Timedelta(days=REFRESH_DAYS)).strftime("%Y-%m-%d")
         for group_syms, group_start in (
-            (list(gap_group), min(gap_group.values()) if gap_group else None),
+            (list(gap_group), gap_fetch_start),
             (new_group, start if new_group else None),
         ):
             if not group_syms or pd.Timestamp(group_start) > end_ts:
@@ -463,10 +519,7 @@ def get_prices(
             full_seed = seed if not seed.empty else pd.DataFrame(
                 columns=["date", "open", "high", "low", "close", "volume", "symbol"]
             )
-            combined_seed = pd.concat([full_seed, delta], ignore_index=True)
-            combined_seed = combined_seed.drop_duplicates(
-                subset=["date", "symbol"], keep="last"
-            )
+            combined_seed = merge_with_readjustment(full_seed, delta)
             try:
                 CACHE_DIR.mkdir(parents=True, exist_ok=True)
                 combined_seed.to_parquet(PRICES_SEED)
